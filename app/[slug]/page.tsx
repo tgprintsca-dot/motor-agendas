@@ -526,6 +526,10 @@ export default function PaginaReserva({
           </p>
         </section>
       )}
+      <p className="mt-8 text-center text-xs text-slate-500">
+        Instalar como app: iPhone, Compartir › Añadir a pantalla de inicio;
+        Android, aviso de instalar.
+      </p>
     </main>
   );
 }

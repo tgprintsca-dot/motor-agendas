@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useCallback, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useMemo, useState } from "react";
 import {
   isSupabaseConfigured,
   supabase,
@@ -10,13 +10,100 @@ import {
 
 type CitaAdmin = {
   id: string;
+  cliente_id: string;
+  servicio_id: string;
   fecha_hora_inicio: string;
   fecha_hora_fin: string;
   estado: EstadoCita;
   comprobante_url: string | null;
   clientes: { nombre: string; telefono_whatsapp: string } | null;
-  servicios: { nombre: string } | null;
+  servicios: { nombre: string; dias_para_retorno: number | null } | null;
 };
+
+// Un cliente que ya cumplió (o superó) el tiempo de retorno de un servicio
+// y no tiene una cita futura para ese mismo servicio.
+type PorVolver = {
+  clienteId: string;
+  servicioId: string;
+  nombre: string;
+  telefono: string;
+  servicioNombre: string;
+  ultimaCita: string;
+  ultimoEstado: EstadoCita;
+  diasPasados: number;
+  diasRetorno: number;
+  diasRetraso: number;
+};
+
+const ENLACE_RESERVAS = "https://motor-agendas.vercel.app";
+
+// Días completos entre dos fechas (se comparan las fechas, no la hora).
+function diasEntre(desde: Date, hasta: Date): number {
+  const dia = 24 * 60 * 60 * 1000;
+  const inicio = Date.UTC(
+    desde.getUTCFullYear(),
+    desde.getUTCMonth(),
+    desde.getUTCDate(),
+  );
+  const fin = Date.UTC(
+    hasta.getUTCFullYear(),
+    hasta.getUTCMonth(),
+    hasta.getUTCDate(),
+  );
+  return Math.floor((fin - inicio) / dia);
+}
+
+// Teléfono venezolano a formato internacional para wa.me:
+// 0424... -> 58424... ; si ya empieza por 58 se deja como está.
+function telefonoWaMe(telefono: string): string {
+  const digitos = telefono.replace(/\D/g, "");
+  if (digitos.startsWith("0")) return `58${digitos.slice(1)}`;
+  return digitos;
+}
+
+function calcularPorVolver(citas: CitaAdmin[], ahora: Date): PorVolver[] {
+  // Última cita no cancelada por cliente + servicio.
+  const ultimas = new Map<string, CitaAdmin>();
+  for (const cita of citas) {
+    if (cita.estado === "cancelada") continue;
+    const clave = `${cita.cliente_id}|${cita.servicio_id}`;
+    const actual = ultimas.get(clave);
+    if (
+      !actual ||
+      new Date(cita.fecha_hora_inicio) > new Date(actual.fecha_hora_inicio)
+    ) {
+      ultimas.set(clave, cita);
+    }
+  }
+
+  const resultado: PorVolver[] = [];
+  for (const cita of ultimas.values()) {
+    const diasRetorno = cita.servicios?.dias_para_retorno ?? null;
+    // Sin tiempo de retorno, el servicio no genera recordatorio.
+    if (diasRetorno === null) continue;
+    const fechaCita = new Date(cita.fecha_hora_inicio);
+    // Si la última cita es futura, el cliente ya tiene cita: no vuelve.
+    if (fechaCita > ahora) continue;
+    const diasPasados = diasEntre(fechaCita, ahora);
+    if (diasPasados < diasRetorno) continue;
+    if (!cita.clientes) continue;
+    resultado.push({
+      clienteId: cita.cliente_id,
+      servicioId: cita.servicio_id,
+      nombre: cita.clientes.nombre,
+      telefono: cita.clientes.telefono_whatsapp,
+      servicioNombre: cita.servicios?.nombre ?? "Servicio",
+      ultimaCita: cita.fecha_hora_inicio,
+      ultimoEstado: cita.estado,
+      diasPasados,
+      diasRetorno,
+      diasRetraso: diasPasados - diasRetorno,
+    });
+  }
+  // Primero los que llevan más retraso.
+  resultado.sort((a, b) => b.diasRetraso - a.diasRetraso);
+  return resultado;
+}
 
 type Filtro = "todas" | "pendiente_pago" | "confirmada" | "cancelada";
 
@@ -70,6 +157,7 @@ export default function PanelDueno({
   const [citas, setCitas] = useState<CitaAdmin[]>([]);
   const [cargandoCitas, setCargandoCitas] = useState(false);
   const [filtro, setFiltro] = useState<Filtro>("todas");
+  const [vista, setVista] = useState<"citas" | "por_volver">("citas");
   const [error, setError] = useState<string | null>(null);
   const [actualizandoId, setActualizandoId] = useState<string | null>(null);
 
@@ -115,7 +203,7 @@ export default function PanelDueno({
     setError(null);
     const { data, error: err } = await supabase
       .from("citas")
-      .select("id, fecha_hora_inicio, fecha_hora_fin, estado, comprobante_url, clientes(nombre, telefono_whatsapp), servicios(nombre)")
+      .select("id, cliente_id, servicio_id, fecha_hora_inicio, fecha_hora_fin, estado, comprobante_url, clientes(nombre, telefono_whatsapp), servicios(nombre, dias_para_retorno)")
       .eq("negocio_id", negocio.id)
       .order("fecha_hora_inicio", { ascending: true });
     if (err) {
@@ -196,6 +284,7 @@ export default function PanelDueno({
   const citasFiltradas =
     filtro === "todas" ? citas : citas.filter((c) => c.estado === filtro);
   const pendientes = citas.filter((c) => c.estado === "pendiente_pago").length;
+  const porVolver = useMemo(() => calcularPorVolver(citas, new Date()), [citas]);
 
   if (!isSupabaseConfigured) {
     return (
@@ -300,7 +389,29 @@ export default function PanelDueno({
         </button>
       </header>
 
-      <div className="flex gap-2 overflow-x-auto pb-1">
+      <div className="flex gap-2">
+        {(
+          [
+            ["citas", `Citas`],
+            ["por_volver", `Por volver (${porVolver.length})`],
+          ] as ["citas" | "por_volver", string][]
+        ).map(([valor, texto]) => (
+          <button
+            key={valor}
+            type="button"
+            onClick={() => setVista(valor)}
+            className={`flex-1 rounded-xl px-3 py-2 text-sm font-semibold ${
+              vista === valor ? "text-white" : "border border-slate-300 bg-white"
+            }`}
+            style={vista === valor ? { backgroundColor: color } : undefined}
+          >
+            {texto}
+          </button>
+        ))}
+      </div>
+
+      {vista === "citas" && (
+      <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
         {(
           [
             ["todas", "Todas"],
@@ -322,6 +433,7 @@ export default function PanelDueno({
           </button>
         ))}
       </div>
+      )}
 
       <button
         type="button"
@@ -338,7 +450,63 @@ export default function PanelDueno({
         </p>
       )}
 
-      {cargandoCitas && citas.length === 0 ? (
+      {vista === "por_volver" ? (
+        porVolver.length === 0 ? (
+          <p className="mt-4 text-sm text-slate-600">
+            Nadie por volver por ahora. Aquí aparecen los clientes que ya
+            cumplieron el tiempo de retorno de su servicio y no tienen una
+            cita futura.
+          </p>
+        ) : (
+          <div className="mt-4 space-y-3">
+            {porVolver.map((cliente) => {
+              const { fecha } = formatFechaHora(cliente.ultimaCita);
+              const mensaje = `Hola ${cliente.nombre}, te escribe ${negocio.nombre}. Ya te toca volver para tu ${etiquetaServicio.toLowerCase()} ${cliente.servicioNombre}: pasaron ${cliente.diasPasados} días desde tu última cita (${fecha}). Reserva de nuevo aquí: ${ENLACE_RESERVAS}/${slug}`;
+              return (
+                <article
+                  key={`${cliente.clienteId}|${cliente.servicioId}`}
+                  className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-bold">{cliente.nombre}</p>
+                      <p className="text-sm text-slate-600">
+                        {cliente.servicioNombre}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-1 text-xs font-semibold ${COLORES_ESTADO[cliente.ultimoEstado]}`}
+                    >
+                      {ETIQUETAS_ESTADO[cliente.ultimoEstado]}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-sm capitalize">
+                    Última cita: {fecha}
+                  </p>
+                  <p className="text-sm text-slate-600">
+                    Hace {cliente.diasPasados} días · Retorno cada{" "}
+                    {cliente.diasRetorno} días
+                  </p>
+                  <p className="mt-1 text-sm font-semibold" style={{ color }}>
+                    {cliente.diasRetraso === 0
+                      ? "Le toca volver hoy"
+                      : `${cliente.diasRetraso} días de retraso`}
+                  </p>
+                  <a
+                    href={`https://wa.me/${telefonoWaMe(cliente.telefono)}?text=${encodeURIComponent(mensaje)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-3 block rounded-xl px-4 py-3 text-center font-semibold text-white"
+                    style={{ backgroundColor: color }}
+                  >
+                    Recordar por WhatsApp
+                  </a>
+                </article>
+              );
+            })}
+          </div>
+        )
+      ) : cargandoCitas && citas.length === 0 ? (
         <p className="mt-4 text-sm text-slate-600">Cargando citas…</p>
       ) : citasFiltradas.length === 0 ? (
         <p className="mt-4 text-sm text-slate-600">
@@ -433,9 +601,16 @@ export default function PanelDueno({
           })}
         </div>
       )}
-      <p className="mt-4 text-center text-xs text-slate-500">
-        Las citas se ordenan por fecha, de la más próxima a la más lejana.
-      </p>
+      {vista === "citas" ? (
+        <p className="mt-4 text-center text-xs text-slate-500">
+          Las citas se ordenan por fecha, de la más próxima a la más lejana.
+        </p>
+      ) : (
+        <p className="mt-4 text-center text-xs text-slate-500">
+          Solo aparecen los servicios con tiempo de retorno. Los que llevan
+          más retraso salen primero.
+        </p>
+      )}
     </main>
   );
 }

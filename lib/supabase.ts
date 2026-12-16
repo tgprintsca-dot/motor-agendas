@@ -15,6 +15,9 @@ export type Negocio = {
   color_primario: string;
   datos_pago: string | null;
   whatsapp_negocio: string;
+  // PIN del panel del dueño (Entrega 2). Se comprueba en la pantalla,
+  // no es autenticación con Supabase Auth.
+  pin_admin: string | null;
   horario_apertura: string; // "09:00"
   horario_cierre: string; // "17:00"
   vocabulario: Vocabulario;
